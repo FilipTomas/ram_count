@@ -2558,10 +2558,8 @@ auto unpack_kmer_forward = [](std::uint64_t hi,
   auto classify_kmer = [&](std::uint64_t hash_no_class,
                            std::uint64_t kmer_hi_bits,
                            std::uint64_t kmer_lo_bits) -> std::uint64_t {
-    std::uint32_t count = 0;
-    if (fastk_kmer_table_) {
-      count = fastk_get_count(kmer_hi_bits, kmer_lo_bits, k_);
-    }
+    // FastK table or internal counter; 0 when neither is loaded
+    const std::uint32_t count = fastk_get_count(kmer_hi_bits, kmer_lo_bits, k_);
 
     // If it's not in the table, treat as "low" by default (class 3)
     if (count == 0) {
