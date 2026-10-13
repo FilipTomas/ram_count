@@ -232,6 +232,9 @@ void KmerCounter::Finalize() {
   for (auto& f : pending_) f.wait();
   pending_.clear();
   Compact();
+  // the filter only gates counting (2^39 bits for a 300 GB read file)
+  std::vector<std::uint64_t>().swap(bloom_);
+  use_bloom_ = false;
 }
 
 void KmerCounter::Count(
