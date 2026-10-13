@@ -1,6 +1,9 @@
 // Copyright (c) 2020 Robert Vaser
 
 #include "ram/minimizer_engine.hpp"
+
+#include <atomic>
+#include <functional>
 #include "ram/gmm.hpp"
 #include "ram/fastk_shim.h"
 //#include "ram/read_rec.hpp"
@@ -70,19 +73,96 @@ MinimizerEngine::MinimizerEngine(
   , repetitive_n_hits_(repetitive_n_hits)
 {}
 
+std::size_t MinimizerEngine::Index::Home(std::uint64_t key) const {
+  // splitmix64 finalizer of the key without its low (once) bit
+  std::uint64_t x = key >> 1;
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ULL;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebULL;
+  x ^= x >> 31;
+  return static_cast<std::size_t>(
+      (static_cast<__uint128_t>(x) * keys_.size()) >> 64);
+}
+
+std::size_t MinimizerEngine::Index::Slot(std::uint64_t value) const {
+  if (keys_.empty()) {
+    return npos;
+  }
+  const std::uint64_t key = value << 1;
+  for (std::size_t i = Home(key); keys_[i] != kEmpty;) {
+    if ((keys_[i] | 1) == (key | 1)) {
+      return i;
+    }
+    if (++i == keys_.size()) {
+      i = 0;
+    }
+  }
+  return npos;
+}
+
 std::uint32_t MinimizerEngine::Index::Find(
-    std::uint64_t key,
+    std::uint64_t value,
     const std::uint64_t** dst) const {
-  auto it = locator.find(key << 1);
-  if (it == locator.end()) {
+  const std::size_t i = Slot(value);
+  if (i == npos) {
     return 0;
   }
-  if (it->first & 1) {
-    *dst = &(it->second);
+  if (keys_[i] & 1) {
+    *dst = &payloads_[i];
     return 1;
   }
-  *dst = &(origins[it->second >> 32]);
-  return static_cast<std::uint32_t>(it->second);
+  *dst = &(origins[payloads_[i] >> 32]);
+  return static_cast<std::uint32_t>(payloads_[i]);
+}
+
+void MinimizerEngine::Index::Clear() {
+  std::vector<std::uint64_t>().swap(origins);
+  std::vector<std::uint64_t>().swap(keys_);
+  std::vector<std::uint64_t>().swap(payloads_);
+  size_ = 0;
+}
+
+void MinimizerEngine::Index::Reserve(std::size_t num_keys) {
+  // at most 3/4 full
+  const std::size_t capacity = num_keys * 4 / 3 + 1;
+  if (capacity <= keys_.size()) {
+    return;
+  }
+  std::vector<std::uint64_t> keys(capacity, kEmpty);
+  std::vector<std::uint64_t> payloads(capacity, 0);
+  keys.swap(keys_);
+  payloads.swap(payloads_);
+  for (std::size_t i = 0; i < keys.size(); ++i) {
+    if (keys[i] != kEmpty) {
+      std::size_t j = Home(keys[i]);
+      while (keys_[j] != kEmpty) {
+        if (++j == keys_.size()) {
+          j = 0;
+        }
+      }
+      keys_[j] = keys[i];
+      payloads_[j] = payloads[i];
+    }
+  }
+}
+
+void MinimizerEngine::Index::Insert(std::uint64_t key, std::uint64_t payload) {
+  if (key == kEmpty) {
+    return;  // the one key colliding with the free mark (p = 2^-63)
+  }
+  if ((size_ + 1) * 4 > keys_.size() * 3) {
+    Reserve(std::max<std::size_t>(1024, 2 * (size_ + 1)));
+  }
+  std::size_t i = Home(key);
+  while (keys_[i] != kEmpty) {
+    if (++i == keys_.size()) {
+      i = 0;
+    }
+  }
+  keys_[i] = key;
+  payloads_[i] = payload;
+  ++size_;
 }
 
 void MinimizerEngine::InitShards(std::size_t shard_pow2) {
@@ -130,9 +210,9 @@ void MinimizerEngine::Minimize(
     bool minhash) {
 
   for (auto& it : index_) {
-    it.origins.clear();
-    it.locator.clear();
+    it.Clear();
   }
+  num_singletons_ = 0;
 
   std::cerr << "[ram::MinimizerEngine::Minimize] constructing minimizer index..."
             << std::endl;
@@ -256,16 +336,16 @@ void MinimizerEngine::FinalizeIndex(std::vector<std::vector<Kmer>>& minimizers) 
       }
 
       index_[i].origins.reserve(num_entries.first);
-      index_[i].locator.reserve(num_entries.second);
+      index_[i].Reserve(num_entries.second);
 
       for (std::uint64_t j = 1, c = 1; j < minimizers[i].size(); ++j, ++c) {
         if (minimizers[i][j - 1].value != minimizers[i][j].value) {
           if (c == 1) {
-            index_[i].locator.emplace(
+            index_[i].Insert(
                 minimizers[i][j - 1].value << 1 | 1,
                 minimizers[i][j - 1].origin);
           } else {
-            index_[i].locator.emplace(
+            index_[i].Insert(
                 minimizers[i][j - 1].value << 1,
                 index_[i].origins.size() << 32 | c);
             for (std::uint64_t k = j - c; k < j; ++k) {
@@ -300,6 +380,152 @@ void MinimizerEngine::FreeReadStoreRange(
   }
 }
 
+void MinimizerEngine::BuildIndexFromCounts(
+    const KmerCounter& counts,
+    std::vector<std::unique_ptr<biosoup::NucleicAcid>>::const_iterator first,
+    std::vector<std::unique_ptr<biosoup::NucleicAcid>>::const_iterator last) {
+  for (auto& it : index_) {
+    it.Clear();
+  }
+  num_singletons_ = 0;
+
+  std::cerr << "[ram::MinimizerEngine::BuildIndexFromCounts] building minimizer "
+               "index from counts..."
+            << std::endl;
+  if (first >= last) {
+    return;
+  }
+
+  const std::uint64_t mask = index_.size() - 1;
+  auto run = [&](std::size_t n, const std::function<void(std::size_t)>& f) {
+    if (thread_pool_ == nullptr) {
+      for (std::size_t i = 0; i < n; ++i) f(i);
+      return;
+    }
+    std::vector<std::future<void>> futures;
+    futures.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      futures.emplace_back(thread_pool_->Submit(f, i));
+    }
+    for (const auto& it : futures) it.wait();
+  };
+
+  // (key, count) of every minimizer seen at least twice, bucketed by index
+  // shard: count the buckets, then fill them through atomic offsets
+  std::vector<std::uint64_t> bucket_size(index_.size(), 0);
+  run(counts.num_shards(), [&](std::size_t shard) {
+    counts.ForEachInShard(shard, [&](std::uint64_t, std::uint64_t key, std::uint32_t) {
+      __atomic_fetch_add(&bucket_size[(key >> 1) & mask], 1ULL, __ATOMIC_RELAXED);
+    });
+  });
+  std::vector<std::vector<std::pair<std::uint64_t, std::uint32_t>>> buckets(index_.size());
+  for (std::size_t i = 0; i < index_.size(); ++i) {
+    buckets[i].resize(bucket_size[i]);
+    bucket_size[i] = 0;
+  }
+  run(counts.num_shards(), [&](std::size_t shard) {
+    counts.ForEachInShard(shard, [&](std::uint64_t, std::uint64_t key, std::uint32_t count) {
+      const std::size_t b = (key >> 1) & mask;
+      const std::uint64_t at =
+          __atomic_fetch_add(&bucket_size[b], 1ULL, __ATOMIC_RELAXED);
+      buckets[b][at] = std::make_pair(key, count);
+    });
+  });
+
+  // per shard, in key order (deterministic layout): reserve each value's
+  // origins; caps[i][slot] is how many origins value's range holds
+  std::vector<std::vector<std::uint32_t>> caps(index_.size());
+  run(index_.size(), [&](std::size_t i) {
+    auto& bucket = buckets[i];
+    std::sort(bucket.begin(), bucket.end());
+    Index& index = index_[i];
+    index.Reserve(bucket.size());
+    std::uint64_t offset = 0;
+    for (const auto& it : bucket) {
+      index.Insert(it.first, offset << 32);
+      offset += it.second;
+    }
+    index.origins.assign(offset, 0);
+    caps[i].assign(index.capacity(), 0);
+    for (const auto& it : bucket) {
+      caps[i][index.Slot(it.first >> 1)] = it.second;
+    }
+    std::vector<std::pair<std::uint64_t, std::uint32_t>>().swap(bucket);
+  });
+
+  // minimize every read again and drop its origins into their ranges; the
+  // low 32 payload bits count them as they arrive
+  std::atomic<std::uint64_t> singletons{0};
+  std::atomic<std::uint64_t> dropped{0};
+  std::vector<std::pair<decltype(first), decltype(first)>> batches;
+  for (auto it = first; it != last;) {
+    auto begin = it;
+    for (std::size_t bases = 0; it != last && bases < 50000000; ++it) {
+      bases += (*it)->inflated_len;
+    }
+    batches.emplace_back(begin, it);
+  }
+  run(batches.size(), [&](std::size_t b) {
+    std::uint64_t local_singletons = 0;
+    std::uint64_t local_dropped = 0;
+    for (auto it = batches[b].first; it != batches[b].second; ++it) {
+      const auto sketch = fastk_counts_ != "" ? MinimizeFastK(*it) : MinimizeByCount(*it);
+      for (const auto& kmer : sketch) {
+        const std::size_t i = kmer.value & mask;
+        Index& index = index_[i];
+        const std::size_t slot = index.Slot(kmer.value);
+        if (slot == Index::npos) {
+          ++local_singletons;
+          continue;
+        }
+        const std::uint64_t old =
+            __atomic_fetch_add(&index.payload(slot), 1ULL, __ATOMIC_RELAXED);
+        const std::uint32_t at = static_cast<std::uint32_t>(old);
+        if (at < caps[i][slot]) {
+          index.origins[(old >> 32) + at] = kmer.origin;
+        } else {
+          ++local_dropped;  // count undercounted by a bloom race
+        }
+      }
+    }
+    singletons += local_singletons;
+    dropped += local_dropped;
+  });
+
+  // final counts, and each range in read order as Minimize() inserts them
+  run(index_.size(), [&](std::size_t i) {
+    Index& index = index_[i];
+    for (std::size_t slot = 0; slot < index.capacity(); ++slot) {
+      if (index.empty_slot(slot)) {
+        continue;
+      }
+      std::uint64_t& payload = index.payload(slot);
+      const std::uint64_t offset = payload >> 32;
+      const std::uint32_t n = std::min<std::uint32_t>(
+          static_cast<std::uint32_t>(payload), caps[i][slot]);
+      payload = offset << 32 | n;
+      std::sort(index.origins.begin() + offset, index.origins.begin() + offset + n);
+    }
+    std::vector<std::uint32_t>().swap(caps[i]);
+  });
+
+  num_singletons_ = singletons;
+  std::cerr << "[ram::MinimizerEngine::BuildIndexFromCounts] "
+            << num_singletons_ << " minimizers occurring once left out, "
+            << dropped << " origins dropped" << std::endl;
+}
+
+void MinimizerEngine::CountMinimizers(
+    const std::unique_ptr<biosoup::NucleicAcid>& sequence,
+    KmerCounter* counts) {
+  for (const auto& it : StoredSketchOrMinimize(sequence)) {
+    counts->AddKey(MinimizerKey(it.value));
+  }
+  if (sequence->id < read_minimizers_.size()) {
+    std::vector<Kmer>().swap(read_minimizers_[sequence->id]);
+  }
+}
+
 std::vector<MinimizerEngine::Kmer> MinimizerEngine::StoredSketchOrMinimize(
     const std::unique_ptr<biosoup::NucleicAcid>& sequence) const {
   const std::uint32_t id = sequence->id;
@@ -313,9 +539,9 @@ void MinimizerEngine::BuildIndexFromStored(
     std::vector<std::unique_ptr<biosoup::NucleicAcid>>::const_iterator first,
     std::vector<std::unique_ptr<biosoup::NucleicAcid>>::const_iterator last) {
   for (auto& it : index_) {
-    it.origins.clear();
-    it.locator.clear();
+    it.Clear();
   }
+  num_singletons_ = 0;
 
   std::cerr << "[ram::MinimizerEngine::BuildIndexFromStored] building minimizer "
                "index from stored sketches..."
@@ -435,28 +661,40 @@ void MinimizerEngine::Filter(double frequency) {
     std::cerr << "[ram::] frequency threshold set to " << occurrence_ << '\n';
     return;
   } else {
-    std::vector<std::uint32_t> occurrences;
+    // hist[c] = number of distinct minimizers occurring c times (capped)
+    const std::size_t cap = 1U << 20;
+    std::vector<std::uint64_t> hist(cap + 1, 0);
+    hist[1] = num_singletons_;
     for (const auto& it : index_) {
-      for (const auto& jt : it.locator) {
-        if (jt.first & 1) {
-          occurrences.emplace_back(1);
-        } else {
-          occurrences.emplace_back(static_cast<std::uint32_t>(jt.second));
+      for (std::size_t i = 0; i < it.capacity(); ++i) {
+        if (it.empty_slot(i)) {
+          continue;
         }
+        const std::uint64_t c = (it.key(i) & 1) ?
+            1 : static_cast<std::uint32_t>(it.payload(i));
+        ++hist[std::min<std::uint64_t>(c, cap)];
       }
     }
-
-    if (occurrences.empty()) {
+    std::uint64_t total = 0;
+    for (const auto c : hist) {
+      total += c;
+    }
+    if (total == 0) {
       occurrence_ = -1;
       std::cerr << "[ram::] frequency threshold set to " << occurrence_ << '\n';
       return;
     }
-
-    std::nth_element(
-        occurrences.begin(),
-        occurrences.begin() + (1 - frequency) * occurrences.size(),
-        occurrences.end());
-    occurrence_ = occurrences[(1 - frequency) * occurrences.size()] + 1;
+    // the value at index (1 - frequency) * total of the sorted occurrences
+    const std::uint64_t rank = (1 - frequency) * total;
+    std::uint64_t seen = 0;
+    std::size_t c = 0;
+    for (; c < cap; ++c) {
+      seen += hist[c];
+      if (seen > rank) {
+        break;
+      }
+    }
+    occurrence_ = c + 1;
   }
   std::cerr << "[ram::] frequency threshold set to " << occurrence_ << '\n';
 }

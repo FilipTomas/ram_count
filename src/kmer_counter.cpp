@@ -130,6 +130,21 @@ void KmerCounter::Add(std::uint64_t hi, std::uint64_t lo) {
   }
 }
 
+void KmerCounter::AddKey(std::uint64_t key, std::uint32_t n) {
+  if (n == 1) {
+    Add(0, key);  // bloom-filtered when the filter is on
+    return;
+  }
+  if (use_bloom_) {
+    throw std::invalid_argument(
+        "[ram::KmerCounter] error: AddKey with n > 1 needs the bloom filter off");
+  }
+  const std::uint64_t h = KeyHash(0, key);
+  Shard& s = shards_[ShardOf(h)];
+  std::lock_guard<std::mutex> lock(s.m);
+  Slot(s, 0, key, h) += n;
+}
+
 std::uint32_t& KmerCounter::Slot(Shard& s, std::uint64_t hi, std::uint64_t lo,
                                  std::uint64_t h) {
   if ((s.size + 1) * 4 > s.lo.size() * 3) {

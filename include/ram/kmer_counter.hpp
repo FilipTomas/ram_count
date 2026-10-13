@@ -69,6 +69,26 @@ class KmerCounter {
   void CountAsync(const biosoup::NucleicAcid* read);
   void Finalize();
 
+  // Count a 64-bit key `n` times directly instead of a read's k-mers, e.g. a
+  // minimizer value; needs k = 32 (keys use the whole word) and key != ~0.
+  // With the bloom filter only n = 1 is allowed (a key is stored from its
+  // second sighting on). Thread-safe; call Finalize() once before any
+  // Lookup(0, key) or ForEachInShard().
+  void AddKey(std::uint64_t key, std::uint32_t n = 1);
+
+  // f(hi, lo, count) for every stored k-mer (or key) of one shard; shards are
+  // independent, so callers can walk them in parallel.
+  std::size_t num_shards() const { return shards_.size(); }
+  template <typename F>
+  void ForEachInShard(std::size_t shard, F f) const {
+    const Shard& s = shards_[shard];
+    for (std::size_t i = 0; i < s.lo.size(); ++i) {
+      if (!IsFree(s, i)) {
+        f(wide_ ? s.hi[i] : 0, s.lo[i], s.counts[i]);
+      }
+    }
+  }
+
   // O(1) exact lookup of a canonical k-mer given the engine's (hi, lo) words.
   // Returns 0 if the k-mer was pruned or never seen. Lock-free: valid only
   // after Count() has completed (no concurrent writers).

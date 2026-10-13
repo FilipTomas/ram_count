@@ -79,11 +79,32 @@ class MinimizerEngine {
   }
 
   // Map/MapRepetitive leave out of the returned anchors every minimizer with
-  // more than this many index occurrences (repeats, whose matches may pin an
-  // alignment to the wrong copy); 0 keeps all
+  // more than this many occurrences in the index (repeats, whose matches may
+  // pin an alignment to the wrong copy); 0 keeps all.
   void set_anchor_max_occurrence(std::uint32_t n) {
     anchor_max_occurrence_ = n;
   }
+
+  // Key of a minimizer value in a minimizer-count table; drops the top bit,
+  // as the index does.
+  static std::uint64_t MinimizerKey(std::uint64_t value) { return value << 1; }
+
+  // Add the read's minimizers (stored by SketchAndMinimizeFastK, else
+  // recomputed) to `counts`, then free its stored sketch.
+  void CountMinimizers(
+      const std::unique_ptr<biosoup::NucleicAcid>& sequence,
+      KmerCounter* counts);
+
+  // Build the index over the reads [first, last) without holding all their
+  // minimizers at once: `counts` (CountMinimizers over the same reads, with
+  // singletons dropped) sizes every minimizer's origins exactly, then the
+  // reads are minimized once more to fill them, in read order as Minimize()
+  // stores them. Minimizers occurring once are left out: they match no other
+  // read. Filter() still sees them for a fractional frequency.
+  void BuildIndexFromCounts(
+      const KmerCounter& counts,
+      std::vector<std::unique_ptr<biosoup::NucleicAcid>>::const_iterator first,
+      std::vector<std::unique_ptr<biosoup::NucleicAcid>>::const_iterator last);
 
   void Hist(
       std::vector<std::unique_ptr<ReadRec>>::const_iterator first,
@@ -296,25 +317,42 @@ private:
     std::uint64_t positions;
   };
 
+  // One shard of the minimizer index: origins grouped by minimizer value and
+  // a flat open-addressing locator from value to them. A locator key is
+  // value << 1 (the top bit is dropped), with the low bit set when the value
+  // occurs once and its payload is that origin; otherwise the payload is
+  // offset << 32 | count into origins.
   class Index {
    public:
     Index() = default;
 
-    std::uint32_t Find(std::uint64_t key, const std::uint64_t** dst) const;
+    // Occurrences of `value`, with *dst at the first origin.
+    std::uint32_t Find(std::uint64_t value, const std::uint64_t** dst) const;
 
-    struct Hash {
-      std::size_t operator()(std::uint64_t key) const {
-        return std::hash<std::uint64_t>()(key >> 1);
-      }
-    };
-    struct KeyEqual {
-      bool operator()(std::uint64_t lhs, std::uint64_t rhs) const {
-        return (lhs >> 1) == (rhs >> 1);
-      }
-    };
+    // Slot holding `value`, or npos.
+    std::size_t Slot(std::uint64_t value) const;
+    static constexpr std::size_t npos = ~static_cast<std::size_t>(0);
+
+    void Clear();
+    void Reserve(std::size_t num_keys);
+    // Add a key (value << 1 | once) not yet present; grows the table.
+    void Insert(std::uint64_t key, std::uint64_t payload);
+
+    std::size_t capacity() const { return keys_.size(); }
+    bool empty_slot(std::size_t i) const { return keys_[i] == kEmpty; }
+    std::uint64_t key(std::size_t i) const { return keys_[i]; }
+    std::uint64_t& payload(std::size_t i) { return payloads_[i]; }
+    std::uint64_t payload(std::size_t i) const { return payloads_[i]; }
 
     std::vector<std::uint64_t> origins;
-    std::unordered_map<std::uint64_t, std::uint64_t, Hash, KeyEqual> locator;
+
+   private:
+    static constexpr std::uint64_t kEmpty = ~0ULL;
+    std::size_t Home(std::uint64_t key) const;
+
+    std::vector<std::uint64_t> keys_;
+    std::vector<std::uint64_t> payloads_;
+    std::size_t size_ = 0;
   };
 
   std::vector<Kmer> Minimize(
@@ -408,6 +446,8 @@ private:
   Histogram *fastk_histogram_ = nullptr;
   const KmerCounter* internal_counter_ = nullptr;
   std::uint32_t anchor_max_occurrence_ = 0;
+  // minimizers occurring once, left out of the index by BuildIndexFromCounts
+  std::uint64_t num_singletons_ = 0;
   std::string fastk_counts_;
   float diploid_coverage_;
   float haploid_coverage_ratio_;
