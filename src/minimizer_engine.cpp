@@ -222,10 +222,12 @@ void MinimizerEngine::FinalizeIndex(std::vector<std::vector<Kmer>>& minimizers) 
               return std::make_pair(0, 0);
             }
 
+            // all 64 bits: values are hashes with the count class on top, so
+            // sorting only the low 2k bits could split a value's run
             RadixSort(
                 minimizers[i].begin(),
                 minimizers[i].end(),
-                k_ * 2,
+                64,
                 Kmer::SortByValue);
 
             minimizers[i].emplace_back(-1, -1);  // stop dummy
