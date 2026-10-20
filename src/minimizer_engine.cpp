@@ -365,6 +365,14 @@ void MinimizerEngine::InitReadStore(std::size_t num_sequences) {
   read_minimizers_.assign(num_sequences, std::vector<Kmer>{});
 }
 
+void MinimizerEngine::KeepCountClasses(std::size_t num_sequences) {
+  read_classes_.assign(num_sequences, std::vector<std::uint8_t>{});
+}
+
+void MinimizerEngine::ClearCountClasses() {
+  std::vector<std::vector<std::uint8_t>>().swap(read_classes_);
+}
+
 void MinimizerEngine::ClearReadStore() {
   std::vector<std::vector<Kmer>>().swap(read_minimizers_);
 }
@@ -2090,6 +2098,11 @@ void MinimizerEngine::SketchAndMinimizeFastK(
   if (sequence->inflated_len < k_) {
     return;
   }
+  std::vector<std::uint8_t>* classes = nullptr;
+  if (sequence->id < read_classes_.size()) {
+    classes = &read_classes_[sequence->id];
+    classes->assign((sequence->inflated_len - k_ + 1 + 3) / 4, 0);
+  }
   if (step == 0) {
     step = 1;
   }
@@ -2287,8 +2300,13 @@ void MinimizerEngine::SketchAndMinimizeFastK(
 
       // ---- minimizer side: runs every position (independent of step) ----
       const std::uint64_t strand_bit = fwd_is_min ? 0ULL : 1ULL;
+      const std::uint8_t count_class = class_from_count(raw_count);
+      if (classes) {
+        const std::uint32_t pos = i - (k_ - 1U);
+        (*classes)[pos >> 2] |= count_class << ((pos & 3) << 1);
+      }
       window_add(
-          set_top2(h, class_from_count(raw_count)),
+          set_top2(h, count_class),
           (static_cast<std::uint64_t>(i - (k_ - 1U)) << 1) | strand_bit);
 
       // ---- feature side: honours `step`, identical to FastKSketchReadInto ----
@@ -2827,6 +2845,18 @@ auto unpack_kmer_forward = [](std::uint64_t hi,
     }
   };
 
+  // the read's stored count classes (KeepCountClasses), else count lookups
+  const std::vector<std::uint8_t>* classes =
+      sequence->id < read_classes_.size() && !read_classes_[sequence->id].empty() ?
+      &read_classes_[sequence->id] : nullptr;
+  auto value_of = [&](std::uint64_t hash_no_class, std::uint64_t kmer_hi_bits,
+                      std::uint64_t kmer_lo_bits, std::uint32_t pos) -> std::uint64_t {
+    if (classes) {
+      return set_top2(hash_no_class, ((*classes)[pos >> 2] >> ((pos & 3) << 1)) & 3);
+    }
+    return classify_kmer(hash_no_class, kmer_hi_bits, kmer_lo_bits);
+  };
+
   std::uint32_t w_ph = 1;
   std::deque<Kmer> window;
 
@@ -2877,10 +2907,11 @@ auto unpack_kmer_forward = [](std::uint64_t hi,
         else if (kmer_hi > rev_kmer_hi) fwd_is_min = false;
         else fwd_is_min = kmer_lo < rev_kmer_lo;
       }
+      const std::uint32_t pos = i - (k_ - 1U);
       if (fwd_is_min) {
-        window_add(classify_kmer(hash2(kmer_hi, kmer_lo), kmer_hi, kmer_lo), (i - (k_ - 1U)) << 1 | 0);
+        window_add(value_of(hash2(kmer_hi, kmer_lo), kmer_hi, kmer_lo, pos), pos << 1 | 0);
       } else {
-        window_add(classify_kmer(hash2(rev_kmer_hi, rev_kmer_lo), rev_kmer_hi, rev_kmer_lo), (i - (k_ - 1U)) << 1 | 1);
+        window_add(value_of(hash2(rev_kmer_hi, rev_kmer_lo), rev_kmer_hi, rev_kmer_lo, pos), pos << 1 | 1);
       }
     }
 

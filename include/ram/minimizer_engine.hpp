@@ -158,6 +158,13 @@ void FastKSketchReadInto(
 
   // Allocate the per-read minimizer store (one slot per sequence id).
   void InitReadStore(std::size_t num_sequences);
+
+  // Keep, while sketching (SketchAndMinimizeFastK), every read's count class
+  // per k-mer position (2 bits, all minimizer selection takes from a count).
+  // MinimizeFastK then uses them instead of count lookups, so the counts can
+  // be released after sketching.
+  void KeepCountClasses(std::size_t num_sequences);
+  void ClearCountClasses();
   // Release the whole store.
   void ClearReadStore();
   // Release the stored minimizers for a range of reads (frees block memory).
@@ -432,6 +439,8 @@ private:
   // Per-read minimizer sketches, indexed by sequence->id. Populated by
   // SketchAndMinimizeFastK, consumed by BuildIndexFromStored and Map.
   std::vector<std::vector<Kmer>> read_minimizers_;
+  // per read, 2-bit count class of each k-mer position (KeepCountClasses)
+  std::vector<std::vector<std::uint8_t>> read_classes_;
   std::shared_ptr<thread_pool::ThreadPool> thread_pool_;
   std::uint32_t het_peak_ = 25;
   std::uint32_t het_std_;  // peak of heterogeneity in the minimizer index
