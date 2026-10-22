@@ -610,49 +610,58 @@ void MinimizerEngine::KmerIdsInRegion(
     return key;
   };
 
+  if (first_pos > last_pos) {
+    return;
+  }
+  // one id per k-mer position, written in place
+  const std::size_t base = out.size();
+  out.resize(base + (last_pos - first_pos + 1));
+  std::uint64_t* dst = out.data() + base;
+  const std::uint32_t last_read_pos = last_pos + k_ - 1;
+
+  if (k_ <= 32) {
+    const std::uint64_t mask = (k_ < 32) ? ((1ULL << (2 * k_)) - 1ULL) : ~0ULL;
+    const std::uint32_t shift = 2 * (k_ - 1);
+    std::uint64_t kmer = 0;
+    std::uint64_t rev_kmer = 0;
+    for (std::uint32_t i = first_pos; i <= last_read_pos; ++i) {
+      const std::uint64_t c = read.Code(i);
+      kmer = ((kmer << 2) | c) & mask;
+      rev_kmer = ((rev_kmer >> 2) | ((c ^ 3ULL) << shift)) & mask;
+      // emit once the first full k-mer (at k-mer position first_pos) is built
+      if (i + 1 >= first_pos + k_) {
+        *dst++ = set_top2(hash2(0, kmer < rev_kmer ? kmer : rev_kmer), 0);
+      }
+    }
+    return;
+  }
+
   std::uint64_t kmer_lo = 0, kmer_hi = 0;
   std::uint64_t rev_kmer_lo = 0, rev_kmer_hi = 0;
-  const std::uint64_t mask_lo = (k_ < 32) ? ((1ULL << (2 * k_)) - 1ULL) : ~0ULL;
-  const std::uint64_t mask_hi = (k_ > 32) ? ((1ULL << (2 * (k_ - 32))) - 1ULL)
-                                          : 0xFFFFFFFFFFFFFFFFULL;
-
-  const std::uint32_t last_read_pos = last_pos + k_ - 1;
+  const std::uint64_t mask_hi = (1ULL << (2 * (k_ - 32))) - 1ULL;
   for (std::uint32_t i = first_pos; i <= last_read_pos; ++i) {
     const std::uint64_t c = read.Code(i);
-    if (k_ <= 32) {
-      kmer_lo = ((kmer_lo << 2) | c) & mask_lo;
-    } else {
-      kmer_hi = ((kmer_hi << 2) | (kmer_lo >> 62));
-      kmer_hi &= mask_hi;
-      kmer_lo = ((kmer_lo << 2) | c);
-    }
+    kmer_hi = ((kmer_hi << 2) | (kmer_lo >> 62));
+    kmer_hi &= mask_hi;
+    kmer_lo = ((kmer_lo << 2) | c);
     const std::uint64_t rc = c ^ 3ULL;
-    if (k_ <= 32) {
-      rev_kmer_lo = (rev_kmer_lo >> 2) | (rc << (2 * (k_ - 1)));
-      rev_kmer_lo &= mask_lo;
-    } else {
-      rev_kmer_lo = (rev_kmer_lo >> 2) | ((rev_kmer_hi & 3ULL) << 62);
-      rev_kmer_hi = (rev_kmer_hi >> 2) | (rc << (2 * (k_ - 33)));
-      rev_kmer_hi &= mask_hi;
-    }
+    rev_kmer_lo = (rev_kmer_lo >> 2) | ((rev_kmer_hi & 3ULL) << 62);
+    rev_kmer_hi = (rev_kmer_hi >> 2) | (rc << (2 * (k_ - 33)));
+    rev_kmer_hi &= mask_hi;
 
     // emit once the first full k-mer (at k-mer position first_pos) is built
     if (i + 1 >= first_pos + k_) {
       bool fwd_is_min = false;
-      if (k_ <= 32) {
-        fwd_is_min = kmer_lo < rev_kmer_lo;
+      if (kmer_hi < rev_kmer_hi) {
+        fwd_is_min = true;
+      } else if (kmer_hi > rev_kmer_hi) {
+        fwd_is_min = false;
       } else {
-        if (kmer_hi < rev_kmer_hi) {
-          fwd_is_min = true;
-        } else if (kmer_hi > rev_kmer_hi) {
-          fwd_is_min = false;
-        } else {
-          fwd_is_min = kmer_lo < rev_kmer_lo;
-        }
+        fwd_is_min = kmer_lo < rev_kmer_lo;
       }
       const std::uint64_t sel_hi = fwd_is_min ? kmer_hi : rev_kmer_hi;
       const std::uint64_t sel_lo = fwd_is_min ? kmer_lo : rev_kmer_lo;
-      out.emplace_back(set_top2(hash2(sel_hi, sel_lo), 0));
+      *dst++ = set_top2(hash2(sel_hi, sel_lo), 0);
     }
   }
 }
