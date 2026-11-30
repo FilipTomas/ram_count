@@ -107,6 +107,8 @@ class KmerCounter {
 
   std::uint32_t k() const { return k_; }
   std::uint64_t num_distinct() const;  // # of retained (>= min_count) k-mers
+  // Heap bytes of the table slots and the bloom filter (by capacity).
+  std::uint64_t heap_bytes() const;
 
   // Coverage peak: the count value in [low, high] shared by the most distinct
   // k-mers (low skips the low-count error region). 0 if the table is empty.

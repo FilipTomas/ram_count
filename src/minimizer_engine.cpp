@@ -373,6 +373,27 @@ void MinimizerEngine::ClearCountClasses() {
   std::vector<std::vector<std::uint8_t>>().swap(read_classes_);
 }
 
+MinimizerEngine::MemoryUsage MinimizerEngine::GetMemoryUsage() const {
+  MemoryUsage m;
+  for (const auto& it : index_) {
+    m.index_table += it.table_bytes();
+    m.index_origins += it.origins.capacity() * sizeof(std::uint64_t);
+  }
+  m.read_minimizers = read_minimizers_.capacity() * sizeof(read_minimizers_[0]);
+  for (const auto& it : read_minimizers_) {
+    m.read_minimizers += it.capacity() * sizeof(Kmer);
+  }
+  m.count_classes = read_classes_.capacity() * sizeof(read_classes_[0]);
+  for (const auto& it : read_classes_) {
+    m.count_classes += it.capacity();
+  }
+  // unordered_map: one node (pair + next pointer + hash) per entry, plus buckets
+  m.kmer_counts = kmer_counts_vec_.capacity() * sizeof(KmerCountKV) +
+                  kmer_counts_.size() * (sizeof(std::pair<std::uint64_t, std::size_t>) + 16) +
+                  kmer_counts_.bucket_count() * sizeof(void*);
+  return m;
+}
+
 void MinimizerEngine::ClearReadStore() {
   std::vector<std::vector<Kmer>>().swap(read_minimizers_);
 }

@@ -254,6 +254,16 @@ std::uint64_t KmerCounter::num_distinct() const {
   return total;
 }
 
+std::uint64_t KmerCounter::heap_bytes() const {
+  std::uint64_t bytes = bloom_.capacity() * sizeof(bloom_[0]);
+  for (const auto& s : shards_) {
+    bytes += s.lo.capacity() * sizeof(std::uint64_t) +
+             s.hi.capacity() * sizeof(std::uint64_t) +
+             s.counts.capacity() * sizeof(std::uint32_t);
+  }
+  return bytes;
+}
+
 std::vector<std::uint64_t> KmerCounter::Histogram(std::uint32_t max) const {
   // Every stride-th shard, from shard `first`; hash-map nodes are scattered,
   // so one thread walking all of them takes minutes on a human chromosome.

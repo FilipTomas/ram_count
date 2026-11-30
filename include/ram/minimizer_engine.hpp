@@ -226,6 +226,17 @@ void FastKSketchReadInto(
     return hom_peak_;
   }
 
+  // Heap bytes of the engine's large structures (by capacity), for memory
+  // profiling.
+  struct MemoryUsage {
+    std::uint64_t index_table = 0;    // index hash slots (keys + payloads)
+    std::uint64_t index_origins = 0;  // origins of minimizers occurring > once
+    std::uint64_t read_minimizers = 0;  // stored per-read sketches
+    std::uint64_t count_classes = 0;    // per-position count classes
+    std::uint64_t kmer_counts = 0;      // FastK-style count map/vector
+  };
+  MemoryUsage GetMemoryUsage() const;
+
 private:
   struct Kmer {
    public:
@@ -346,6 +357,9 @@ private:
     void Insert(std::uint64_t key, std::uint64_t payload);
 
     std::size_t capacity() const { return keys_.size(); }
+    std::uint64_t table_bytes() const {
+      return (keys_.capacity() + payloads_.capacity()) * sizeof(std::uint64_t);
+    }
     bool empty_slot(std::size_t i) const { return keys_[i] == kEmpty; }
     std::uint64_t key(std::size_t i) const { return keys_[i]; }
     std::uint64_t& payload(std::size_t i) { return payloads_[i]; }
