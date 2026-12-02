@@ -14,6 +14,10 @@
 #include <unordered_map>
 #include <map>
 #include <fstream>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
 
 
 namespace ram {
@@ -116,10 +120,41 @@ std::uint32_t MinimizerEngine::Index::Find(
   return static_cast<std::uint32_t>(payloads_[i]);
 }
 
+std::uint32_t MinimizerEngine::Index::FindPart(
+    std::uint64_t value,
+    const std::uint64_t** dst,
+    std::uint32_t* in_part,
+    std::uint32_t* before) const {
+  const std::size_t i = Slot(value);
+  if (i == npos) {
+    *in_part = *before = 0;
+    return 0;
+  }
+  if (keys_[i] & 1) {
+    *dst = &payloads_[i];
+    *in_part = 1;
+    *before = 0;
+    return 1;
+  }
+  const std::uint32_t n = static_cast<std::uint32_t>(payloads_[i]);
+  if (part_n.empty()) {
+    *dst = &(origins[payloads_[i] >> 32]);
+    *in_part = n;
+    *before = 0;
+    return n;
+  }
+  *in_part = part_n[i];
+  *before = part_before[i];
+  *dst = *in_part ? &(origins[payloads_[i] >> 32]) : nullptr;
+  return n;
+}
+
 void MinimizerEngine::Index::Clear() {
   std::vector<std::uint64_t>().swap(origins);
   std::vector<std::uint64_t>().swap(keys_);
   std::vector<std::uint64_t>().swap(payloads_);
+  std::vector<std::uint32_t>().swap(part_n);
+  std::vector<std::uint32_t>().swap(part_before);
   size_ = 0;
 }
 
@@ -371,6 +406,74 @@ void MinimizerEngine::KeepCountClasses(std::size_t num_sequences) {
 
 void MinimizerEngine::ClearCountClasses() {
   std::vector<std::vector<std::uint8_t>>().swap(read_classes_);
+  if (classes_fd_ >= 0) {
+    ::close(classes_fd_);
+    ::unlink(classes_path_.c_str());
+    classes_fd_ = -1;
+  }
+  std::vector<std::uint64_t>().swap(class_offsets_);
+  std::vector<std::uint32_t>().swap(class_sizes_);
+  classes_end_ = 0;
+}
+
+void MinimizerEngine::SpillCountClasses(const std::string& path) {
+  classes_path_ = path;
+  classes_fd_ = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
+  if (classes_fd_ < 0) {
+    throw std::runtime_error("[ram::] cannot create " + path + ": " + std::strerror(errno));
+  }
+  class_offsets_.assign(read_classes_.size(), std::uint64_t{kNotSpilled});
+  class_sizes_.assign(read_classes_.size(), 0);
+  classes_end_ = 0;
+}
+
+void MinimizerEngine::SpillReadClasses(std::uint32_t id) {
+  if (classes_fd_ < 0 || id >= read_classes_.size() || read_classes_[id].empty()) {
+    return;
+  }
+  auto& c = read_classes_[id];
+  const std::uint64_t at = __atomic_fetch_add(&classes_end_, c.size(), __ATOMIC_RELAXED);
+  for (std::size_t done = 0; done < c.size();) {
+    const ssize_t n = ::pwrite(classes_fd_, c.data() + done, c.size() - done, at + done);
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n <= 0) {
+      throw std::runtime_error("[ram::] cannot write count classes to " + classes_path_ +
+                               ": " + std::strerror(errno));
+    }
+    done += static_cast<std::size_t>(n);
+  }
+  class_offsets_[id] = at;
+  class_sizes_[id] = static_cast<std::uint32_t>(c.size());
+  std::vector<std::uint8_t>().swap(c);
+}
+
+const std::vector<std::uint8_t>* MinimizerEngine::ReadClasses(std::uint32_t id) const {
+  if (id >= read_classes_.size()) {
+    return nullptr;
+  }
+  if (!read_classes_[id].empty()) {
+    return &read_classes_[id];
+  }
+  if (classes_fd_ < 0 || class_offsets_[id] == kNotSpilled) {
+    return nullptr;
+  }
+  thread_local std::vector<std::uint8_t> buffer;
+  buffer.resize(class_sizes_[id]);
+  for (std::size_t done = 0; done < buffer.size();) {
+    const ssize_t n = ::pread(classes_fd_, buffer.data() + done, buffer.size() - done,
+                              class_offsets_[id] + done);
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n <= 0) {
+      throw std::runtime_error("[ram::] cannot read count classes from " + classes_path_ +
+                               ": " + std::strerror(errno));
+    }
+    done += static_cast<std::size_t>(n);
+  }
+  return &buffer;
 }
 
 MinimizerEngine::MemoryUsage MinimizerEngine::GetMemoryUsage() const {
@@ -383,7 +486,9 @@ MinimizerEngine::MemoryUsage MinimizerEngine::GetMemoryUsage() const {
   for (const auto& it : read_minimizers_) {
     m.read_minimizers += it.capacity() * sizeof(Kmer);
   }
-  m.count_classes = read_classes_.capacity() * sizeof(read_classes_[0]);
+  m.count_classes = read_classes_.capacity() * sizeof(read_classes_[0]) +
+                    class_offsets_.capacity() * sizeof(std::uint64_t) +
+                    class_sizes_.capacity() * sizeof(std::uint32_t);
   for (const auto& it : read_classes_) {
     m.count_classes += it.capacity();
   }
@@ -542,6 +647,156 @@ void MinimizerEngine::BuildIndexFromCounts(
   std::cerr << "[ram::MinimizerEngine::BuildIndexFromCounts] "
             << num_singletons_ << " minimizers occurring once left out, "
             << dropped << " origins dropped" << std::endl;
+}
+
+// Runs f(0..n-1) on the pool (or inline without one) and waits.
+static void RunParallel(const std::shared_ptr<thread_pool::ThreadPool>& pool,
+                        std::size_t n, const std::function<void(std::size_t)>& f) {
+  if (pool == nullptr) {
+    for (std::size_t i = 0; i < n; ++i) f(i);
+    return;
+  }
+  std::vector<std::future<void>> futures;
+  futures.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    futures.emplace_back(pool->Submit(f, i));
+  }
+  for (const auto& it : futures) it.wait();
+}
+
+void MinimizerEngine::BuildIndexTable(const KmerCounter& counts) {
+  for (auto& it : index_) {
+    it.Clear();
+  }
+  num_singletons_ = 0;
+  const std::uint64_t mask = index_.size() - 1;
+  // (key, count) of every minimizer seen at least twice, bucketed by shard
+  std::vector<std::uint64_t> bucket_size(index_.size(), 0);
+  RunParallel(thread_pool_, counts.num_shards(), [&](std::size_t shard) {
+    counts.ForEachInShard(shard, [&](std::uint64_t, std::uint64_t key, std::uint32_t) {
+      __atomic_fetch_add(&bucket_size[(key >> 1) & mask], 1ULL, __ATOMIC_RELAXED);
+    });
+  });
+  std::vector<std::vector<std::pair<std::uint64_t, std::uint32_t>>> buckets(index_.size());
+  for (std::size_t i = 0; i < index_.size(); ++i) {
+    buckets[i].resize(bucket_size[i]);
+    bucket_size[i] = 0;
+  }
+  RunParallel(thread_pool_, counts.num_shards(), [&](std::size_t shard) {
+    counts.ForEachInShard(shard, [&](std::uint64_t, std::uint64_t key, std::uint32_t count) {
+      const std::size_t b = (key >> 1) & mask;
+      const std::uint64_t at = __atomic_fetch_add(&bucket_size[b], 1ULL, __ATOMIC_RELAXED);
+      buckets[b][at] = std::make_pair(key, count);
+    });
+  });
+  // the payload holds the count over all reads; the offset into the current
+  // part's origins goes in its high bits once a part is filled
+  RunParallel(thread_pool_, index_.size(), [&](std::size_t i) {
+    auto& bucket = buckets[i];
+    std::sort(bucket.begin(), bucket.end());
+    Index& index = index_[i];
+    index.Reserve(bucket.size());
+    for (const auto& it : bucket) {
+      index.Insert(it.first, it.second);
+    }
+    index.part_n.assign(index.capacity(), 0);
+    index.part_before.assign(index.capacity(), 0);
+    std::vector<std::pair<std::uint64_t, std::uint32_t>>().swap(bucket);
+  });
+  std::cerr << "[ram::MinimizerEngine::BuildIndexTable] split index: "
+            << counts.num_distinct() << " minimizers occurring more than once"
+            << std::endl;
+}
+
+void MinimizerEngine::FillIndexPart(
+    std::vector<std::unique_ptr<biosoup::NucleicAcid>>::const_iterator first,
+    std::vector<std::unique_ptr<biosoup::NucleicAcid>>::const_iterator last) {
+  const std::uint64_t mask = index_.size() - 1;
+  // the previous part's origins count as before this one
+  RunParallel(thread_pool_, index_.size(), [&](std::size_t i) {
+    Index& index = index_[i];
+    for (std::size_t slot = 0; slot < index.capacity(); ++slot) {
+      index.part_before[slot] += index.part_n[slot];
+      index.part_n[slot] = 0;
+    }
+    std::vector<std::uint64_t>().swap(index.origins);
+  });
+  std::vector<std::pair<decltype(first), decltype(first)>> batches;
+  for (auto it = first; it != last;) {
+    auto begin = it;
+    for (std::size_t bases = 0; it != last && bases < 50000000; ++it) {
+      bases += (*it)->inflated_len;
+    }
+    batches.emplace_back(begin, it);
+  }
+  auto sketch_of = [&](const std::unique_ptr<biosoup::NucleicAcid>& read) {
+    return fastk_counts_ != "" ? MinimizeFastK(read) : MinimizeByCount(read);
+  };
+  // count this part's origins per value
+  std::atomic<std::uint64_t> singletons{0};
+  RunParallel(thread_pool_, batches.size(), [&](std::size_t b) {
+    std::uint64_t local = 0;
+    for (auto it = batches[b].first; it != batches[b].second; ++it) {
+      for (const auto& kmer : sketch_of(*it)) {
+        Index& index = index_[kmer.value & mask];
+        const std::size_t slot = index.Slot(kmer.value);
+        if (slot == Index::npos) {
+          ++local;
+          continue;
+        }
+        __atomic_fetch_add(&index.part_n[slot], 1U, __ATOMIC_RELAXED);
+      }
+    }
+    singletons += local;
+  });
+  // offsets, then the counts again as fill cursors
+  RunParallel(thread_pool_, index_.size(), [&](std::size_t i) {
+    Index& index = index_[i];
+    std::uint64_t offset = 0;
+    for (std::size_t slot = 0; slot < index.capacity(); ++slot) {
+      if (index.empty_slot(slot)) {
+        continue;
+      }
+      std::uint64_t& payload = index.payload(slot);
+      payload = offset << 32 | static_cast<std::uint32_t>(payload);
+      offset += index.part_n[slot];
+      index.part_n[slot] = 0;
+    }
+    index.origins.assign(offset, 0);
+  });
+  RunParallel(thread_pool_, batches.size(), [&](std::size_t b) {
+    for (auto it = batches[b].first; it != batches[b].second; ++it) {
+      for (const auto& kmer : sketch_of(*it)) {
+        Index& index = index_[kmer.value & mask];
+        const std::size_t slot = index.Slot(kmer.value);
+        if (slot == Index::npos) {
+          continue;
+        }
+        const std::uint32_t at =
+            __atomic_fetch_add(&index.part_n[slot], 1U, __ATOMIC_RELAXED);
+        index.origins[(index.payload(slot) >> 32) + at] = kmer.origin;
+      }
+    }
+  });
+  // each value's origins in read order, as the whole index holds them
+  RunParallel(thread_pool_, index_.size(), [&](std::size_t i) {
+    Index& index = index_[i];
+    for (std::size_t slot = 0; slot < index.capacity(); ++slot) {
+      if (index.empty_slot(slot) || index.part_n[slot] < 2) {
+        continue;
+      }
+      const std::uint64_t offset = index.payload(slot) >> 32;
+      std::sort(index.origins.begin() + offset,
+                index.origins.begin() + offset + index.part_n[slot]);
+    }
+  });
+  num_singletons_ += singletons;
+}
+
+void MinimizerEngine::ClearIndexPart() {
+  for (auto& it : index_) {
+    std::vector<std::uint64_t>().swap(it.origins);
+  }
 }
 
 void MinimizerEngine::CountMinimizers(
@@ -808,7 +1063,8 @@ std::vector<biosoup::Overlap> MinimizerEngine::Map(
   for (const auto& kmer : sketch) {
     std::uint32_t i = kmer.value & mask;
     const uint64_t* origins = nullptr;
-    auto n = index_[i].Find(kmer.value, &origins);
+    std::uint32_t in_part = 0, before = 0;
+    auto n = index_[i].FindPart(kmer.value, &origins, &in_part, &before);
     if (anchors && anchor_max_occurrence_ && n > anchor_max_occurrence_) {
       repetitive.emplace_back(kmer.position());
     }
@@ -836,7 +1092,7 @@ std::vector<biosoup::Overlap> MinimizerEngine::Map(
     filtered_hits.clear();
     prev = kmer.position();
 
-    for (; n; n--, ++origins) {
+    for (std::uint32_t j = 0; j < in_part; ++j, ++origins) {
         add_match(kmer, *origins);
     }
 /*    if (n > occurrence_) {
@@ -1113,15 +1369,19 @@ std::vector<biosoup::Overlap> MinimizerEngine::MapRepetitive(
   for (const auto& kmer : sketch) {
     std::uint32_t i = kmer.value & mask;
     const uint64_t* origins = nullptr;
-    auto n = index_[i].Find(kmer.value, &origins);
+    std::uint32_t in_part = 0, before = 0;
+    auto n = index_[i].FindPart(kmer.value, &origins, &in_part, &before);
     if (anchors && anchor_max_occurrence_ && n > anchor_max_occurrence_) {
       repetitive.emplace_back(kmer.position());
     }
 
     if (n > occurrence_) {
-      // cap all high-frequency k-mers; don't discard any
+      // cap all high-frequency k-mers; don't discard any: the first `capped`
+      // origins over all reads, of which this part holds those past `before`
       std::uint32_t capped = std::min(n, repetitive_n_hits_);
-      for (std::uint32_t j = 0; j < capped; ++j, ++origins) {
+      const std::uint32_t take =
+          capped > before ? std::min(capped - before, in_part) : 0;
+      for (std::uint32_t j = 0; j < take; ++j, ++origins) {
         add_match(kmer, *origins);
       }
       if (filtered) {
@@ -1130,7 +1390,7 @@ std::vector<biosoup::Overlap> MinimizerEngine::MapRepetitive(
       continue;
     }
 
-    for (; n; n--, ++origins) {
+    for (std::uint32_t j = 0; j < in_part; ++j, ++origins) {
       add_match(kmer, *origins);
     }
   }
@@ -2877,8 +3137,7 @@ auto unpack_kmer_forward = [](std::uint64_t hi,
 
   // the read's stored count classes (KeepCountClasses), else count lookups
   const std::vector<std::uint8_t>* classes =
-      sequence->id < read_classes_.size() && !read_classes_[sequence->id].empty() ?
-      &read_classes_[sequence->id] : nullptr;
+      ReadClasses(sequence->id);
   auto value_of = [&](std::uint64_t hash_no_class, std::uint64_t kmer_hi_bits,
                       std::uint64_t kmer_lo_bits, std::uint32_t pos) -> std::uint64_t {
     if (classes) {

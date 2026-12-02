@@ -106,6 +106,20 @@ class MinimizerEngine {
       std::vector<std::unique_ptr<biosoup::NucleicAcid>>::const_iterator first,
       std::vector<std::unique_ptr<biosoup::NucleicAcid>>::const_iterator last);
 
+  // A split index, for less memory than BuildIndexFromCounts: the table of
+  // every minimizer seen at least twice keeps its count over all reads (so
+  // Filter(), the occurrence cut and the repetitive-position marks see the
+  // whole index), and only one range of reads' origins is held at a time.
+  // FillIndexPart() takes the ranges in read order; Map() and MapRepetitive()
+  // against a part return exactly the overlaps whose target is in it, as the
+  // whole index would (origins sorted, repetitive caps counted across parts).
+  void BuildIndexTable(const KmerCounter& counts);
+  void FillIndexPart(
+      std::vector<std::unique_ptr<biosoup::NucleicAcid>>::const_iterator first,
+      std::vector<std::unique_ptr<biosoup::NucleicAcid>>::const_iterator last);
+  // Frees the current part's origins (the table stays).
+  void ClearIndexPart();
+
   void Hist(
       std::vector<std::unique_ptr<ReadRec>>::const_iterator first,
       std::vector<std::unique_ptr<ReadRec>>::const_iterator last,
@@ -165,6 +179,12 @@ void FastKSketchReadInto(
   // be released after sketching.
   void KeepCountClasses(std::size_t num_sequences);
   void ClearCountClasses();
+  // Count classes on disk, for less memory: after KeepCountClasses(),
+  // SpillCountClasses(path) creates the file; SpillReadClasses(id) writes a
+  // read's classes there and frees them, and minimizing reads them back (into
+  // a per-thread buffer). ClearCountClasses() deletes the file.
+  void SpillCountClasses(const std::string& path);
+  void SpillReadClasses(std::uint32_t id);
   // Release the whole store.
   void ClearReadStore();
   // Release the stored minimizers for a range of reads (frees block memory).
@@ -346,6 +366,11 @@ private:
 
     // Occurrences of `value`, with *dst at the first origin.
     std::uint32_t Find(std::uint64_t value, const std::uint64_t** dst) const;
+    // Occurrences of `value` over all reads; of those, *in_part are in the
+    // current part of a split index (at *dst) and *before in the parts before
+    // it. An unsplit index has them all in its one part.
+    std::uint32_t FindPart(std::uint64_t value, const std::uint64_t** dst,
+                           std::uint32_t* in_part, std::uint32_t* before) const;
 
     // Slot holding `value`, or npos.
     std::size_t Slot(std::uint64_t value) const;
@@ -358,7 +383,8 @@ private:
 
     std::size_t capacity() const { return keys_.size(); }
     std::uint64_t table_bytes() const {
-      return (keys_.capacity() + payloads_.capacity()) * sizeof(std::uint64_t);
+      return (keys_.capacity() + payloads_.capacity()) * sizeof(std::uint64_t) +
+             (part_n.capacity() + part_before.capacity()) * sizeof(std::uint32_t);
     }
     bool empty_slot(std::size_t i) const { return keys_[i] == kEmpty; }
     std::uint64_t key(std::size_t i) const { return keys_[i]; }
@@ -366,6 +392,11 @@ private:
     std::uint64_t payload(std::size_t i) const { return payloads_[i]; }
 
     std::vector<std::uint64_t> origins;
+    // a split index (BuildIndexTable, FillIndexPart): per slot, the value's
+    // origins in the current part and in the parts before it; the payload's
+    // low bits keep its count over all reads
+    std::vector<std::uint32_t> part_n;
+    std::vector<std::uint32_t> part_before;
 
    private:
     static constexpr std::uint64_t kEmpty = ~0ULL;
@@ -455,6 +486,16 @@ private:
   std::vector<std::vector<Kmer>> read_minimizers_;
   // per read, 2-bit count class of each k-mer position (KeepCountClasses)
   std::vector<std::vector<std::uint8_t>> read_classes_;
+  // count classes spilled to classes_path_ (SpillCountClasses): per read, its
+  // offset in the file (kNotSpilled if in memory or none) and size
+  static constexpr std::uint64_t kNotSpilled = ~0ULL;
+  int classes_fd_ = -1;
+  std::string classes_path_;
+  std::vector<std::uint64_t> class_offsets_;
+  std::vector<std::uint32_t> class_sizes_;
+  std::uint64_t classes_end_ = 0;  // next free offset (atomic builtins)
+  // a read's count classes, from memory or the spill file; nullptr if none
+  const std::vector<std::uint8_t>* ReadClasses(std::uint32_t id) const;
   std::shared_ptr<thread_pool::ThreadPool> thread_pool_;
   std::uint32_t het_peak_ = 25;
   std::uint32_t het_std_;  // peak of heterogeneity in the minimizer index
